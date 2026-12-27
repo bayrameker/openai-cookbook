@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from assistants.errors import LiveResponseError
+from shared.metrics.interaction import build_ticks, compute_interaction_metrics
 from shared.single_turn.response import ResponseCollector
 from shared.single_turn.runtime import CallerAudioCompletion
 
@@ -138,6 +139,46 @@ def test_audio_and_user_relative_latency_are_preserved() -> None:
     assert result["first_text_time_ms"] == 210
     assert result["assistant_text"] == "Answer"
     assert result["input_transcript"] == "Request"
+
+
+def audio_delta(state: ResponseCollector, at_ms: int, samples: int, *, amplitude: int = 1000) -> None:
+    state.now_ms = at_ms
+    pcm = amplitude.to_bytes(2, "little", signed=True) * samples
+    state.observe({"type": "session.output_audio.delta", "delta": base64.b64encode(pcm).decode()}, at_ms)
+
+
+@pytest.mark.parametrize("first_samples", [1199, 1200, 1201])
+def test_packet_split_cannot_turn_overlapping_speech_into_a_reply(first_samples: int) -> None:
+    state = collector()
+    timeline = state.event_timeline
+    timeline.add_audio("user", 0, 200, True)
+    # The first two packets contain exactly 100 ms of speech at 24 kHz.
+    audio_delta(state, 100, first_samples)
+    audio_delta(state, 137, 2400 - first_samples)
+    audio_delta(state, 177, 2400)
+
+    metrics = compute_interaction_metrics(build_ticks(timeline, 20, 24_000), tick_ms=20, timeline=timeline)
+    assert timeline.speech_intervals("assistant") == ((100, 300),)
+    assert metrics["counts"]["response_excluded_count"] == 1
+    assert metrics["counts"]["response_total"] == 0
+    assert metrics["response_rate"] is None
+    assert metrics["response_latency_ms"] is None
+
+
+def test_audio_clock_preserves_a_real_one_millisecond_gap() -> None:
+    state = collector()
+    audio_delta(state, 100, 1199)
+    audio_delta(state, 137, 1201)
+    audio_delta(state, 201, 2400)
+    assert state.event_timeline.speech_intervals("assistant") == ((100, 200), (201, 301))
+
+
+def test_first_speech_and_timeline_agree_when_a_short_delta_crosses_a_millisecond() -> None:
+    state = collector()
+    audio_delta(state, 100, 1199, amplitude=0)
+    audio_delta(state, 137, 12)
+    assert state.event_timeline.speech_intervals("assistant") == ((149, 150),)
+    assert state.result(200)["first_assistant_speech_offset_ms"] == 149
 
 
 def test_continuing_silent_pcm_does_not_block_a_completed_answer() -> None:
